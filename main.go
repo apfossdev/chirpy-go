@@ -1,17 +1,19 @@
 package main
 
-import "net/http"
+import (
+	"net/http"
+	"log"
+)
 
 func main() {
 	mux := http.NewServeMux()
+
+	mux.Handle("/", http.FileServer(http.Dir(".")))
 
 	server := &http.Server{
 		Addr:    ":8080",
 		Handler: mux,
 	}
 
-	err := server.ListenAndServe()
-	if err != nil {
-		return
-	}
+	log.Fatal(server.ListenAndServe())
 }
