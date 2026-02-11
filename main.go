@@ -8,9 +8,7 @@ import (
 func main() {
 	mux := http.NewServeMux()
 
-	mux.Handle("/", http.FileServer(http.Dir(".assets/logo.png")))
-	fileServer := http.FileServer(http.Dir("./assets"))
-	mux.Handle("/assets", http.StripPrefix("/assets/", fileServer))
+	mux.Handle("/", http.FileServer(http.Dir(".")))
 
 	server := &http.Server{
 		Addr:    ":8080",
