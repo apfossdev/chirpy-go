@@ -1,26 +1,29 @@
 package main
 
 import (
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
-	"sync/atomic"
-	"strings"
-	"github.com/joho/godotenv"
 	"os"
-	"database/sql"
-	"github.com/apfossdev/chirpy-go/internal/database"
+	"strings"
+	"sync/atomic"
 	"time"
+	"sort"
+
+	"github.com/apfossdev/chirpy-go/internal/auth"
+	"github.com/apfossdev/chirpy-go/internal/database"
 	"github.com/google/uuid"
 	_ "github.com/lib/pq"
-	"github.com/apfossdev/chirpy-go/internal/auth"
 )
 
 type apiConfig struct {
 	fileserverHits atomic.Int32
-	DB *database.Queries
-	platform string
+	DB             *database.Queries
+	platform       string
+	jwtSecret      string
+	polkaKey       string
 }
 
 type User struct {
@@ -28,6 +31,7 @@ type User struct {
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
 	Email     string    `json:"email"`
+	IsChirpyRed bool     `json:"is_chirpy_red"`
 }
 
 type Chirp struct {
@@ -48,67 +52,209 @@ func (cfg *apiConfig) middlewareMetricsInc(next http.Handler) http.Handler {
 func (cfg *apiConfig) handlerMetrics(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Write([]byte(fmt.Sprintf(`
-	<html>
-  	<body>
-			<h1>Welcome, Chirpy Admin</h1>
-			<p>Chirpy has been visited %d times!</p>
-  	</body>
-	</html>`, cfg.fileserverHits.Load())))
+<html>
+<body>
+<h1>Welcome, Chirpy Admin</h1>
+<p>Chirpy has been visited %d times!</p>
+</body>
+</html>
+`, cfg.fileserverHits.Load())))
 }
 
 func respondWithJSON(w http.ResponseWriter, code int, payload interface{}) {
-	payloadData, err := json.Marshal(payload)
+	data, err := json.Marshal(payload)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, err.Error(), 500)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
-	w.Write(payloadData)
+	w.Write(data)
 }
 
 func profaneChirpCleaner(chirp string) string {
-	profaneList := []string{"kerfuffle", "sharbert", "fornax"}
-	chirpSlice := strings.Split(chirp, " ")
-	for i,chirpFromSlice := range chirpSlice {
-		for _, profaneWord := range profaneList {
-			if strings.ToLower(chirpFromSlice) == profaneWord {
-				chirpSlice[i] = "****"
+	bad := []string{"kerfuffle", "sharbert", "fornax"}
+	words := strings.Split(chirp, " ")
+	for i, w := range words {
+		for _, b := range bad {
+			if strings.ToLower(w) == b {
+				words[i] = "****"
 			}
 		}
 	}
-	return strings.Join(chirpSlice, " ")
+	return strings.Join(words, " ")
+}
+
+func (cfg *apiConfig) createUser(w http.ResponseWriter, r *http.Request) {
+	type params struct {
+		Email    string `json:"email"`
+		Password string `json:"password"`
+	}
+
+	var p params
+	if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
+		w.WriteHeader(400)
+		return
+	}
+
+	hash, err := auth.HashPassword(p.Password)
+	if err != nil {
+		w.WriteHeader(500)
+		return
+	}
+
+	user, err := cfg.DB.CreateUser(r.Context(), database.CreateUserParams{
+		Email:          p.Email,
+		HashedPassword: hash,
+	})
+	if err != nil {
+		w.WriteHeader(500)
+		return
+	}
+
+	respondWithJSON(w, 201, User{
+		ID:        user.ID,
+		CreatedAt: user.CreatedAt,
+		UpdatedAt: user.UpdatedAt,
+		Email:     user.Email,
+		IsChirpyRed: user.IsChirpyRed,
+	})
+}
+
+func (cfg *apiConfig) loginUser(w http.ResponseWriter, r *http.Request) {
+	type params struct {
+		Email    string `json:"email"`
+		Password string `json:"password"`
+	}
+
+	var p params
+	if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
+		w.WriteHeader(401)
+		return
+	}
+
+	user, err := cfg.DB.GetUserByEmail(r.Context(), p.Email)
+	if err != nil {
+		w.WriteHeader(401)
+		return
+	}
+
+	ok, _ := auth.CheckPasswordHash(p.Password, user.HashedPassword)
+	if !ok {
+		w.WriteHeader(401)
+		return
+	}
+
+	accessToken, err := auth.MakeJWT(user.ID, cfg.jwtSecret, time.Hour)
+	if err != nil {
+		w.WriteHeader(500)
+		return
+	}
+
+	// FIX: MakeRefreshToken returns (string, error) — capture both values
+	refreshToken, err := auth.MakeRefreshToken()
+	if err != nil {
+		w.WriteHeader(500)
+		return
+	}
+
+	_, err = cfg.DB.CreateRefreshToken(r.Context(), database.CreateRefreshTokenParams{
+		Token:     refreshToken,
+		UserID:    user.ID,
+		ExpiresAt: time.Now().UTC().Add(60 * 24 * time.Hour),
+	})
+	if err != nil {
+		w.WriteHeader(500)
+		return
+	}
+
+	respondWithJSON(w, 200, map[string]interface{}{
+		"id":            user.ID,
+		"created_at":    user.CreatedAt,
+		"updated_at":    user.UpdatedAt,
+		"email":         user.Email,
+		"token":         accessToken,
+		"refresh_token": refreshToken,
+		"is_chirpy_red":  user.IsChirpyRed,
+	})
+}
+
+func (cfg *apiConfig) refreshHandler(w http.ResponseWriter, r *http.Request) {
+	token, err := auth.GetBearerToken(r.Header)
+	if err != nil {
+		w.WriteHeader(401)
+		return
+	}
+
+	user, err := cfg.DB.GetUserFromRefreshToken(r.Context(), token)
+	if err != nil {
+		w.WriteHeader(401)
+		return
+	}
+
+	newToken, err := auth.MakeJWT(user.ID, cfg.jwtSecret, time.Hour)
+	if err != nil {
+		w.WriteHeader(500)
+		return
+	}
+
+	respondWithJSON(w, 200, map[string]string{"token": newToken})
+}
+
+func (cfg *apiConfig) revokeHandler(w http.ResponseWriter, r *http.Request) {
+	token, err := auth.GetBearerToken(r.Header)
+	if err != nil {
+		w.WriteHeader(401)
+		return
+	}
+
+	if err := cfg.DB.RevokeRefreshToken(r.Context(), token); err != nil {
+		w.WriteHeader(401)
+		return
+	}
+
+	w.WriteHeader(204)
 }
 
 func (cfg *apiConfig) createChirp(w http.ResponseWriter, r *http.Request) {
-	type parameters struct {
-		Body string `json:"body"`
-		UserId uuid.UUID `json:"user_id"`
+	tokenStr, err := auth.GetBearerToken(r.Header)
+	if err != nil {
+		w.WriteHeader(401)
+		return
 	}
 
-	decoder := json.NewDecoder(r.Body)
-	params := parameters{}
-	err := decoder.Decode(&params)
+	userID, err := auth.ValidateJWT(tokenStr, cfg.jwtSecret)
 	if err != nil {
-		respondWithJSON(w, 400, map[string]string{"error": err.Error()})
+		w.WriteHeader(401)
 		return
 	}
-	if len(params.Body) > 140 {
-		respondWithJSON(w, 400, map[string]string{"error": "Chirp is too long"})
+
+	type params struct {
+		Body string `json:"body"`
+	}
+	var p params
+	if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
+		w.WriteHeader(400)
 		return
 	}
-	params.Body = profaneChirpCleaner(params.Body)
+
+	if len(p.Body) > 140 {
+		w.WriteHeader(400)
+		return
+	}
+
+	p.Body = profaneChirpCleaner(p.Body)
 
 	chirp, err := cfg.DB.CreateChirp(r.Context(), database.CreateChirpParams{
-		Body: params.Body,
-		UserID: params.UserId,
+		Body:   p.Body,
+		UserID: userID,
 	})
 	if err != nil {
-		respondWithJSON(w, 500, map[string]string{"error": err.Error()})
+		w.WriteHeader(500)
 		return
 	}
 
-	respondWithJSON(w, http.StatusCreated,  Chirp{
+	respondWithJSON(w, 201, Chirp{
 		ID:        chirp.ID,
 		CreatedAt: chirp.CreatedAt,
 		UpdatedAt: chirp.UpdatedAt,
@@ -117,54 +263,41 @@ func (cfg *apiConfig) createChirp(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (cfg *apiConfig) createUser(w http.ResponseWriter, r *http.Request) {
-	type parameters struct { 
-		Email string `json:"email"` 
-	}
-	decoder := json.NewDecoder(r.Body)
-	params := parameters{}
-	err := decoder.Decode(&params)
-	if err != nil {
-		respondWithJSON(w, 400, map[string]string{"error": err.Error()})
-		return
-	}
-	user, err := cfg.DB.CreateUser(r.Context(), params.Email)
-	if err != nil {
-		respondWithJSON(w, 500, map[string]string{"error": err.Error()})
-		return
-	}
-	userStruct := User{
-		ID: user.ID,
-		CreatedAt: user.CreatedAt,
-		UpdatedAt: user.UpdatedAt,
-		Email: user.Email,
-	}
-	respondWithJSON(w, http.StatusCreated, userStruct)
-}
-
-func (cfg *apiConfig) resetHandler(w http.ResponseWriter, r *http.Request){
-	if cfg.platform != "dev" {
-		w.WriteHeader(http.StatusForbidden)
-		return
-	}
-	cfg.fileserverHits.Store(0)
-	err := cfg.DB.Reset(r.Context())
-	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		return
-	}
-	w.WriteHeader(http.StatusOK)
-}
-
 func (cfg *apiConfig) getChirps(w http.ResponseWriter, r *http.Request) {
-	chirps, err := cfg.DB.GetChirps(r.Context())
+	authorIDStr := r.URL.Query().Get("author_id")
+	sortParam := r.URL.Query().Get("sort")
+
+	var chirps []database.Chirp
+	var err error
+
+	if authorIDStr != "" {
+		authorID, parseErr := uuid.Parse(authorIDStr)
+		if parseErr != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		chirps, err = cfg.DB.GetChirpsByAuthor(r.Context(), authorID)
+	} else {
+		chirps, err = cfg.DB.GetChirps(r.Context())
+	}
+
 	if err != nil {
 		respondWithJSON(w, 500, map[string]string{"error": err.Error()})
 		return
+	}
+
+	// default = asc
+	if sortParam == "desc" {
+		sort.Slice(chirps, func(i, j int) bool {
+			return chirps[i].CreatedAt.After(chirps[j].CreatedAt)
+		})
+	} else {
+		sort.Slice(chirps, func(i, j int) bool {
+			return chirps[i].CreatedAt.Before(chirps[j].CreatedAt)
+		})
 	}
 
 	resp := make([]Chirp, len(chirps))
-
 	for i, c := range chirps {
 		resp[i] = Chirp{
 			ID:        c.ID,
@@ -175,78 +308,226 @@ func (cfg *apiConfig) getChirps(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	respondWithJSON(w, http.StatusOK, resp)
+	respondWithJSON(w, 200, resp)
 }
 
 func (cfg *apiConfig) getChirp(w http.ResponseWriter, r *http.Request) {
-	idStr := r.PathValue("chirpID")
-
-	id, err := uuid.Parse(idStr)
+	id, err := uuid.Parse(r.PathValue("chirpID"))
 	if err != nil {
-		w.WriteHeader(http.StatusNotFound)
+		w.WriteHeader(404)
 		return
 	}
 
 	chirp, err := cfg.DB.GetChirp(r.Context(), id)
 	if err != nil {
-		if err == sql.ErrNoRows {
-			w.WriteHeader(http.StatusNotFound)
-			return
-		}
-		respondWithJSON(w, 500, map[string]string{"error": err.Error()})
+		w.WriteHeader(404)
 		return
 	}
 
-	resp := Chirp{
+	respondWithJSON(w, 200, Chirp{
 		ID:        chirp.ID,
 		CreatedAt: chirp.CreatedAt,
 		UpdatedAt: chirp.UpdatedAt,
 		Body:      chirp.Body,
 		UserID:    chirp.UserID,
+	})
+}
+
+func (cfg *apiConfig) resetHandler(w http.ResponseWriter, r *http.Request) {
+	if cfg.platform == "prod" {
+		w.WriteHeader(403)
+		return
+	}
+	cfg.fileserverHits.Store(0)
+	cfg.DB.Reset(r.Context())
+	w.WriteHeader(200)
+}
+
+func (cfg *apiConfig) updateUser(w http.ResponseWriter, r *http.Request) {
+	tokenStr, err := auth.GetBearerToken(r.Header)
+	if err != nil {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
 	}
 
-	respondWithJSON(w, http.StatusOK, resp)
+	userID, err := auth.ValidateJWT(tokenStr, cfg.jwtSecret)
+	if err != nil {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+
+	type params struct {
+		Email    string `json:"email"`
+		Password string `json:"password"`
+	}
+
+	var p params
+	if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
+		respondWithJSON(w, 400, map[string]string{"error": err.Error()})
+		return
+	}
+
+	hash, err := auth.HashPassword(p.Password)
+	if err != nil {
+		w.WriteHeader(500)
+		return
+	}
+
+	user, err := cfg.DB.UpdateUser(r.Context(),
+		database.UpdateUserParams{
+			ID:             userID,
+			Email:          p.Email,
+			HashedPassword: hash,
+		})
+	if err != nil {
+		w.WriteHeader(500)
+		return
+	}
+
+	respondWithJSON(w, 200, User{
+		ID:        user.ID,
+		CreatedAt: user.CreatedAt,
+		UpdatedAt: user.UpdatedAt,
+		Email:     user.Email,
+		IsChirpyRed: user.IsChirpyRed,
+	})
+}
+
+func (cfg *apiConfig) deleteChirp(w http.ResponseWriter, r *http.Request) {
+	tokenStr, err := auth.GetBearerToken(r.Header)
+	if err != nil {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+
+	userID, err := auth.ValidateJWT(tokenStr, cfg.jwtSecret)
+	if err != nil {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+
+	idStr := r.PathValue("chirpID")
+	chirpID, err := uuid.Parse(idStr)
+	if err != nil {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+
+	chirp, err := cfg.DB.GetChirp(r.Context(), chirpID)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+
+	if chirp.UserID != userID {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+
+	if err := cfg.DB.DeleteChirp(r.Context(), chirpID); err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (cfg *apiConfig) polkaWebhook(w http.ResponseWriter, r *http.Request) {
+	key, err := auth.GetAPIKey(r.Header)
+	if err != nil || key != cfg.polkaKey {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+
+	type body struct {
+		Event string `json:"event"`
+		Data  struct {
+			UserID uuid.UUID `json:"user_id"`
+		} `json:"data"`
+	}
+
+	var b body
+	if err := json.NewDecoder(r.Body).Decode(&b); err != nil {
+		w.WriteHeader(204)
+		return
+	}
+
+	if b.Event != "user.upgraded" {
+		w.WriteHeader(204)
+		return
+	}
+
+	user, err := cfg.DB.UpgradeUserToRed(r.Context(), b.Data.UserID)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			w.WriteHeader(404)
+			return
+		}
+		w.WriteHeader(500)
+		return
+	}
+
+	_ = user // not used, but ensures query executed
+
+	w.WriteHeader(204)
 }
 
 func main() {
-	godotenv.Load()
 	dbURL := os.Getenv("DB_URL")
+	if dbURL == "" {
+		log.Fatal("DB_URL must be set")
+	}
+
 	db, err := sql.Open("postgres", dbURL)
 	if err != nil {
 		log.Fatal(err)
 	}
-	dbQueries := database.New(db)
+	if err := db.Ping(); err != nil {
+		log.Fatal(err)
+	}
+
+	secret := os.Getenv("JWT_SECRET")
+	if secret == "" {
+		secret = "devsecret"
+	}
+
+	polkaKey := "f271c81ff7084ee5b99a5091b42d486e"
+
+	apiCfg := apiConfig{
+		DB:        database.New(db),
+		platform:  os.Getenv("PLATFORM"),
+		jwtSecret: secret,
+		polkaKey:  polkaKey,
+	}
 
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /api/healthz", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		w.WriteHeader(http.StatusOK)
+		w.WriteHeader(200)
 		w.Write([]byte("OK"))
 	})
 
-	apiCfg := apiConfig{
-		fileserverHits: atomic.Int32{},
-		DB: dbQueries,
-		platform: os.Getenv("PLATFORM"),
-	}
-
 	fileServer := http.FileServer(http.Dir("."))
-
-	wrappedHandler := apiCfg.middlewareMetricsInc(http.StripPrefix("/app", fileServer))
-	mux.Handle("/app/", wrappedHandler)
+	mux.Handle("/app/", apiCfg.middlewareMetricsInc(http.StripPrefix("/app", fileServer)))
 
 	mux.HandleFunc("GET /admin/metrics", apiCfg.handlerMetrics)
-	mux.HandleFunc("POST /api/chirps", apiCfg.createChirp)
-	mux.HandleFunc("POST /api/users", apiCfg.createUser)
 	mux.HandleFunc("POST /admin/reset", apiCfg.resetHandler)
+
+	mux.HandleFunc("POST /api/users", apiCfg.createUser)
+	mux.HandleFunc("POST /api/login", apiCfg.loginUser)
+	mux.HandleFunc("POST /api/refresh", apiCfg.refreshHandler)
+	mux.HandleFunc("POST /api/revoke", apiCfg.revokeHandler)
+
+	mux.HandleFunc("POST /api/chirps", apiCfg.createChirp)
 	mux.HandleFunc("GET /api/chirps", apiCfg.getChirps)
 	mux.HandleFunc("GET /api/chirps/{chirpID}", apiCfg.getChirp)
+	mux.HandleFunc("PUT /api/users", apiCfg.updateUser)
+	mux.HandleFunc("DELETE /api/chirps/{chirpID}", apiCfg.deleteChirp)
+	mux.HandleFunc("POST /api/polka/webhooks", apiCfg.polkaWebhook)
 
-	server := &http.Server{
-		Addr:    ":8080",
-		Handler: mux,
-	}
-
-	log.Fatal(server.ListenAndServe())
+	log.Fatal(http.ListenAndServe(":8080", mux))
 }
